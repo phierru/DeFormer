@@ -41,3 +41,17 @@ def test_released_sizes(name, expected):
     model = DeFormer(DeFormerConfig(**dict(load_group("model", name))))
     assert abs(count_parameters(model) - expected) < 0.05e6
 
+
+
+def test_row_chunked_attention_matches(monkeypatch):
+    # Apple GPUs (MPS) attend over a few rows per call; force that split on CPU and compare.
+    from deformer.model.layers import JointAttention
+    torch.manual_seed(0)
+    attn = JointAttention(64).eval()
+    x = torch.randn(7, 10, 64)                                            # 7 rows of 10 tokens
+    ids = torch.cartesian_prod(torch.arange(2), torch.arange(5))          # [10, 2] token positions
+    with torch.no_grad():
+        full = attn(x, ids)
+        monkeypatch.setattr(JointAttention, "_rows_per_call", lambda self, x: 3)
+        chunked = attn(x, ids)
+    torch.testing.assert_close(chunked, full)

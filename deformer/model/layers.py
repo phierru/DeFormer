@@ -115,16 +115,24 @@ class JointAttention(nn.Module):
 
     def forward(self, x: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
         """x [B, L, C], ids [L, 2] -> [B, L, C]."""
-        B, L, C = x.shape
-        if x.device.type == "mps":
-            # Apple GPUs build the full [rows, H, L, L] score matrix and return garbage instead of
-            # failing when an allocation is too large, so attend over a few rows at a time.
-            rows = max(1, MPS_SCORE_BYTES // (self.num_heads * L * L * 4))
-            if rows < B:
-                return torch.cat([self._forward(xc, ids) for xc in x.split(rows)])
+        rows = self._rows_per_call(x)
+        if rows < x.shape[0]:
+            return torch.cat([self._forward(xc, ids) for xc in x.split(rows)])
         return self._forward(x, ids)
 
+    def _rows_per_call(self, x: torch.Tensor) -> int:
+        """Rows of x [B, L, C] to attend over per call: all of them, except on Apple GPUs (MPS).
+
+        MPS builds the full [rows, H, L, L] score matrix and returns NaN instead of failing when
+        that allocation is too large, so there the rows are split to keep it under MPS_SCORE_BYTES.
+        """
+        B, L, _ = x.shape
+        if x.device.type != "mps":
+            return B
+        return max(1, MPS_SCORE_BYTES // (self.num_heads * L * L * x.element_size()))
+
     def _forward(self, x: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        """Attention over every row of x [B, L, C] in one call -> [B, L, C]."""
         B, L, C = x.shape
         q, k, v = self.qkv(x).view(B, L, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         cos, sin = self.rope(ids)
