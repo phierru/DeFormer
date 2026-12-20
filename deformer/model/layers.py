@@ -116,12 +116,26 @@ class JointAttention(nn.Module):
     def forward(self, x: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
         """x [B, L, C], ids [L, 2] -> [B, L, C]."""
         B, L, C = x.shape
+        if x.device.type == "mps":
+            # Apple GPUs build the full [rows, H, L, L] score matrix and return garbage instead of
+            # failing when an allocation is too large, so attend over a few rows at a time.
+            rows = max(1, MPS_SCORE_BYTES // (self.num_heads * L * L * 4))
+            if rows < B:
+                return torch.cat([self._forward(xc, ids) for xc in x.split(rows)])
+        return self._forward(x, ids)
+
+    def _forward(self, x: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        B, L, C = x.shape
         q, k, v = self.qkv(x).view(B, L, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         cos, sin = self.rope(ids)
         q = self.rope.rotate(self.q_norm(q), cos, sin)
         k = self.rope.rotate(self.k_norm(k), cos, sin)
         o = F.scaled_dot_product_attention(q, k, v)            # [B, H, L, head_dim]
         return self.out(o.transpose(1, 2).reshape(B, L, C))
+
+
+# Largest attention score matrix per call on Apple GPUs (MPS); see JointAttention.forward.
+MPS_SCORE_BYTES = 1 << 30
 
 
 class ResidualAttention(nn.Module):
